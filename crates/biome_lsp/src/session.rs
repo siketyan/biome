@@ -37,7 +37,7 @@ use futures::StreamExt;
 use futures::stream::futures_unordered::FuturesUnordered;
 use papaya::{HashMap, HashSet};
 use parking_lot::RwLock;
-use rustc_hash::{FxBuildHasher, FxHashMap};
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use serde_json::Value;
 use std::sync::atomic::Ordering;
 use std::sync::atomic::{AtomicBool, AtomicI32};
@@ -176,8 +176,7 @@ pub(crate) struct Session {
     diagnostics_refresh: OnceLock<AbortHandle>,
 
     /// Lock used to synchronize multiple atomic operations to load the configuration file
-    loading_operations:
-        TokioRwLock<FxHashMap<Utf8PathBuf, tokio::sync::broadcast::Sender<ConfigurationStatus>>>,
+    loading_operations: TokioRwLock<FxHashMap<Utf8PathBuf, LoadingOperation>>,
 
     /// Cached configuration status per base path to avoid reloading on every request.
     configuration_status_by_path:
@@ -193,6 +192,14 @@ struct InitializeParams {
     client_capabilities: ClientCapabilities,
     client_information: Option<ClientInformation>,
     root_uri: Option<Uri>,
+}
+
+/// A configuration load that other tasks can wait for.
+struct LoadingOperation {
+    /// Sends the status of the configuration once it's loaded.
+    sender: tokio::sync::broadcast::Sender<ConfigurationStatus>,
+    /// Whether the operation also reloads the nested configurations that are already loaded.
+    is_reload: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -681,6 +688,19 @@ impl Session {
             .values()
             .flatten()
             .any(|registered_path| registered_path == &path)
+    }
+
+    /// Returns the files that the plugins of the projects in this session are made of.
+    pub(crate) fn plugin_source_paths(&self) -> FxHashSet<Utf8PathBuf> {
+        let workspace = self
+            .workspace
+            .with_client(&self.db_state, ClientId::new(self.key.0));
+        self.projects
+            .pin()
+            .values()
+            .chain(self.detached_projects.pin().iter())
+            .flat_map(|project_key| workspace.project_plugin_source_paths(*project_key))
+            .collect()
     }
 
     /// Stops retaining a removed project after it has been closed.
@@ -1463,41 +1483,43 @@ impl Session {
                 return *status;
             }
         }
-        {
-            let operations = self.loading_operations.read().await;
 
-            if let Some(sender) = operations.get(&path_to_index).cloned() {
-                drop(operations); // Release read lock
-
-                // Wait for the ongoing operation to complete
-                let mut receiver = sender.subscribe();
-                match receiver.recv().await {
-                    Ok(status) => {
-                        debug!(
-                            "Reused configuration loading result for path: {:?}",
-                            base_path
+        // An operation that is already running may have read the files before the change that
+        // requested this reload, so its result can't be reused. The result of a reload that starts
+        // later can.
+        let mut is_running_operation_outdated = reload;
+        let tx = loop {
+            let (mut receiver, is_reload) = {
+                let mut operations = self.loading_operations.write().await;
+                match operations.get(&path_to_index) {
+                    Some(operation) => (operation.sender.subscribe(), operation.is_reload),
+                    None => {
+                        // Create a broadcast channel for this operation
+                        let (tx, _rx) = tokio::sync::broadcast::channel(1);
+                        operations.insert(
+                            path_to_index.clone(),
+                            LoadingOperation {
+                                sender: tx.clone(),
+                                is_reload: reload,
+                            },
                         );
-                        return status;
-                    }
-                    Err(_) => {
-                        // The sender was dropped or no more messages, continue to load
-                        debug!(
-                            "Configuration loading broadcast ended for path: {:?}",
-                            base_path
-                        );
+                        break tx;
                     }
                 }
+            };
+
+            // Wait for the ongoing operation to complete
+            match receiver.recv().await {
+                Ok(status) if !is_running_operation_outdated && (is_reload || !reload) => {
+                    debug!(
+                        "Reused configuration loading result for path: {:?}",
+                        base_path
+                    );
+                    return status;
+                }
+                _ => is_running_operation_outdated = false,
             }
-        }
-
-        // Create a broadcast channel for this operation
-        let (tx, _rx) = tokio::sync::broadcast::channel(1);
-
-        // Store the receiver for other tasks to subscribe to
-        {
-            let mut operations = self.loading_operations.write().await;
-            operations.insert(path_to_index.clone(), tx.clone());
-        }
+        };
 
         // Perform the actual loading
         let status = self
@@ -2056,6 +2078,44 @@ mod tests {
                 "client/registerCapability"
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn reload_does_not_reuse_an_operation_that_is_already_running() {
+        let session = create_test_session();
+        let base_path = Utf8PathBuf::from("/workspace");
+        let (running_operation, _receiver) = tokio::sync::broadcast::channel(1);
+        session.loading_operations.write().await.insert(
+            base_path.clone(),
+            LoadingOperation {
+                sender: running_operation.clone(),
+                is_reload: true,
+            },
+        );
+
+        let load = |reload| {
+            let session = session.clone();
+            let hint = ConfigurationPathHint::FromWorkspace(base_path.clone());
+            spawn(async move { session.load_biome_configuration_file(hint, reload).await })
+        };
+        let first_load = load(false);
+        let reload = load(true);
+        while running_operation.receiver_count() < 3 {
+            tokio::task::yield_now().await;
+        }
+
+        // The status of the running operation differs from the one of an actual load.
+        running_operation
+            .send(ConfigurationStatus::EditorConfigError)
+            .unwrap();
+        session.loading_operations.write().await.remove(&base_path);
+        drop(running_operation);
+
+        assert!(matches!(
+            first_load.await.unwrap(),
+            ConfigurationStatus::EditorConfigError
+        ));
+        assert!(matches!(reload.await.unwrap(), ConfigurationStatus::Loaded));
     }
 
     #[tokio::test]

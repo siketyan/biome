@@ -132,6 +132,11 @@ pub struct WorkspaceServer {
     #[cfg(feature = "plugins")]
     plugin_caches: Arc<HashMap<Utf8PathBuf, PluginCache>>,
 
+    /// Files that the configured plugins are made of, grouped by project and by the directory of
+    /// the configuration that declares the plugins.
+    #[cfg(feature = "plugins")]
+    plugin_source_paths: HashMap<(ProjectKey, Utf8PathBuf), FxHashSet<Utf8PathBuf>>,
+
     /// Stores the document (text content + version number) associated with a URL
     documents: HashMap<Utf8PathBuf, Document, FxBuildHasher>,
 
@@ -576,6 +581,35 @@ fn load_project_git_ignore_patterns(
     Ok(ignores.root_is_empty)
 }
 
+/// Replaces the symbolic links in `path`, including those of its parent directories, with their
+/// targets. Components that don't exist are kept.
+#[cfg(feature = "plugins")]
+fn resolve_symbolic_links(fs: &dyn FsWithResolverProxy, path: &Utf8Path) -> Utf8PathBuf {
+    const MAX_LINKS: usize = 40;
+
+    let mut path = path.to_path_buf();
+    // The limit stops links that point at each other.
+    for _ in 0..MAX_LINKS {
+        let resolved = path.ancestors().find_map(|ancestor| {
+            if !fs.path_is_symlink(ancestor) {
+                return None;
+            }
+            let target = ancestor.parent()?.join(fs.read_link(ancestor).ok()?);
+            let rest = path.strip_prefix(ancestor).ok()?;
+            Some(normalize_path(&if rest.as_str().is_empty() {
+                target
+            } else {
+                target.join(rest)
+            }))
+        });
+        match resolved {
+            Some(resolved) => path = resolved,
+            None => break,
+        }
+    }
+    path
+}
+
 fn resolve_git_dir(fs: &dyn FsWithResolverProxy, directory: &Utf8Path) -> Option<Utf8PathBuf> {
     let dot_git = directory.join(".git");
 
@@ -640,6 +674,8 @@ impl WorkspaceServer {
             project_layout: Default::default(),
             #[cfg(feature = "plugins")]
             plugin_caches: Default::default(),
+            #[cfg(feature = "plugins")]
+            plugin_source_paths: Default::default(),
             documents: new_views_map(FxBuildHasher),
             search_provider,
             scanner: Scanner::new(watcher_tx),
@@ -2036,13 +2072,15 @@ impl WorkspaceServerWithDb<'_> {
         })
     }
 
+    /// Loads `plugins`, and returns them with the errors and the files that they are made of.
     #[cfg(feature = "plugins")]
     fn load_plugins(
         &self,
         base_path: &Utf8Path,
         plugins: &Plugins,
-    ) -> (PluginCache, Vec<PluginDiagnostic>) {
+    ) -> (PluginCache, Vec<PluginDiagnostic>, FxHashSet<Utf8PathBuf>) {
         let mut diagnostics = Vec::new();
+        let mut source_paths = FxHashSet::default();
         let plugin_cache = PluginCache::default();
 
         for plugin_config in plugins.iter() {
@@ -2054,6 +2092,7 @@ impl WorkspaceServerWithDb<'_> {
                 base_path,
                 includes,
                 plugin_config.resolved_package_specifier(),
+                &mut source_paths,
             ) {
                 Ok((plugin, _)) => {
                     plugin_cache.insert_plugin(plugin_config, plugin);
@@ -2062,7 +2101,34 @@ impl WorkspaceServerWithDb<'_> {
             }
         }
 
-        (plugin_cache, diagnostics)
+        // Editors report changes to the real path of a file, even if the plugin is configured
+        // through a symbolic link, such as a package of the same monorepo in `node_modules`.
+        let real_paths: Vec<_> = source_paths
+            .iter()
+            .map(|path| resolve_symbolic_links(self.fs.as_ref(), path))
+            .collect();
+        source_paths.extend(real_paths);
+
+        (plugin_cache, diagnostics, source_paths)
+    }
+
+    /// Returns the files that the plugins of a project are made of, including the plugins of its
+    /// nested configurations. The plugins must be loaded again when any of these files changes.
+    pub fn project_plugin_source_paths(&self, project_key: ProjectKey) -> Vec<Utf8PathBuf> {
+        cfg_select! {
+            feature = "plugins" => {
+                self.plugin_source_paths
+                    .pin()
+                    .iter()
+                    .filter(|((key, _), _)| *key == project_key)
+                    .flat_map(|(_, paths)| paths.iter().cloned())
+                    .collect()
+            }
+            _ => {
+                let _ = project_key;
+                Vec::new()
+            }
+        }
     }
 
     #[cfg(feature = "plugins")]
@@ -3571,12 +3637,22 @@ impl Workspace for WorkspaceServerWithDb<'_> {
         #[cfg(feature = "plugins")]
         {
             let plugin_base_path = workspace_directory.clone().unwrap_or_default();
-            let (plugin_cache, plugin_diagnostics) =
+            let (plugin_cache, plugin_diagnostics, mut source_paths) =
                 self.load_plugins(&plugin_base_path, &settings.as_all_plugins());
 
             let has_errors = plugin_diagnostics
                 .iter()
                 .any(|d| d.severity() >= Severity::Error);
+
+            let all_source_paths = self.plugin_source_paths.pin();
+            let source_paths_key = (project_key, plugin_base_path.clone());
+            // A failure can hide files that the plugins still depend on, such as an import that
+            // comes after a missing one. The files of the previous load are kept until the
+            // plugins load again.
+            if has_errors && let Some(previous) = all_source_paths.get(&source_paths_key) {
+                source_paths.extend(previous.iter().cloned());
+            }
+            all_source_paths.insert(source_paths_key, source_paths);
 
             if has_errors {
                 return Err(WorkspaceError::plugin_errors(plugin_diagnostics));
@@ -3675,6 +3751,9 @@ impl Workspace for WorkspaceServerWithDb<'_> {
             self.plugin_caches
                 .pin()
                 .retain(|path, _| !path.starts_with(&project_path));
+            self.plugin_source_paths
+                .pin()
+                .retain(|(project_key, _), _| *project_key != params.project_key);
         }
         Ok(())
     }

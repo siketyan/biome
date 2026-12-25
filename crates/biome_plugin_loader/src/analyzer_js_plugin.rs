@@ -147,9 +147,17 @@ impl AnalyzerJsPlugin {
         path: &Utf8Path,
         includes: Option<PluginIncludes>,
     ) -> Result<Self, PluginDiagnostic> {
+        Self::load_from_sources(Arc::new(JsModuleSources::new(fs)), path, includes)
+    }
+
+    /// Loads the plugin at `path`, reading its modules from `sources`.
+    pub(crate) fn load_from_sources(
+        sources: Arc<JsModuleSources>,
+        path: &Utf8Path,
+        includes: Option<PluginIncludes>,
+    ) -> Result<Self, PluginDiagnostic> {
         // Load the plugin in the main thread here to catch errors while loading,
         // and to extract the queried kinds.
-        let sources = Arc::new(JsModuleSources::new(fs));
         let plugin = load_plugin(sources.clone(), path)?;
 
         let mut kinds: Vec<RawSyntaxKind> = plugin

@@ -3411,6 +3411,140 @@ export const renameReference = defineRule({
 }
 
 #[tokio::test]
+async fn reloads_js_plugin_when_its_files_change() -> Result<()> {
+    let write_plugin = |fs: &MemoryFileSystem, message: &str| {
+        fs.insert(
+            to_utf8_file_path_buf(uri!("plugin.js")),
+            format!(
+                r#"import {{ ast, defineRule, registerDiagnostic }} from "@biomejs/runtime/plugin";
+                import {{ suffix }} from "./helper.js";
+                export default defineRule({{
+                    query: ast("JS_MODULE"),
+                    run: (node) => registerDiagnostic(node, "error", `{message} ${{suffix}}`),
+                }});"#
+            ),
+        );
+    };
+    let write_helper = |fs: &MemoryFileSystem, suffix: &str| {
+        fs.insert(
+            to_utf8_file_path_buf(uri!("helper.js")),
+            format!(r#"export const suffix = "{suffix}";"#),
+        );
+    };
+
+    let fs = Arc::new(MemoryFileSystem::default());
+    fs.insert(
+        to_utf8_file_path_buf(uri!("biome.json")),
+        r#"{ "plugins": ["./plugin.js"], "linter": { "rules": { "recommended": false } } }"#,
+    );
+    write_plugin(&fs, "one");
+    write_helper(&fs, "a");
+
+    let factory = ServerFactory::new_with_fs(fs.clone());
+    let (service, client) = factory.create().into_inner();
+    let (stream, sink) = client.split();
+    let mut server = Server::new(service);
+    let (sender, mut receiver) = channel(CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(client_handler(stream, sink, sender));
+
+    server.initialize().await?;
+    server.initialized().await?;
+    server.load_configuration().await?;
+    server.open_document("export {};").await?;
+
+    let published_messages = |messages: &'static [&'static str]| {
+        move |notification: &ServerNotification| {
+            matches!(
+                notification,
+                ServerNotification::PublishDiagnostics(params)
+                    if params.diagnostics.iter().map(|d| d.message.as_str()).eq(messages.iter().copied())
+            )
+        }
+    };
+    let changed = |uri: Uri| lsp::DidChangeWatchedFilesParams {
+        changes: vec![lsp::FileEvent {
+            uri,
+            typ: lsp::FileChangeType::CHANGED,
+        }],
+    };
+
+    wait_for_notification(&mut receiver, published_messages(&["one a"]))
+        .await
+        .context("expected the diagnostic of the initial plugin")?;
+
+    write_plugin(&fs, "two");
+    server
+        .notify(
+            "workspace/didChangeWatchedFiles",
+            changed(uri!("plugin.js")),
+        )
+        .await?;
+    wait_for_notification(&mut receiver, published_messages(&["two a"]))
+        .await
+        .context("expected the diagnostic of the changed plugin")?;
+
+    write_helper(&fs, "b");
+    server
+        .notify(
+            "workspace/didChangeWatchedFiles",
+            changed(uri!("helper.js")),
+        )
+        .await?;
+    wait_for_notification(&mut receiver, published_messages(&["two b"]))
+        .await
+        .context("expected the diagnostic of the changed import")?;
+
+    // A plugin that fails to load must be loaded again once its files are fixed.
+    fs.remove(&to_utf8_file_path_buf(uri!("helper.js")));
+    server
+        .notify(
+            "workspace/didChangeWatchedFiles",
+            changed(uri!("helper.js")),
+        )
+        .await?;
+    wait_for_notification(&mut receiver, published_messages(&[]))
+        .await
+        .context("expected no diagnostics while the plugin is broken")?;
+
+    // The missing import stays tracked even if it never resolved.
+    fs.insert(
+        to_utf8_file_path_buf(uri!("plugin.js")),
+        r#"import "./created-later.js";"#,
+    );
+    server
+        .notify(
+            "workspace/didChangeWatchedFiles",
+            changed(uri!("plugin.js")),
+        )
+        .await?;
+    let session = factory.sessions.lock().unwrap().values().next().cloned();
+    let session = session.context("server session not found")?;
+    assert!(
+        session
+            .plugin_source_paths()
+            .contains(&to_utf8_file_path_buf(uri!("created-later.js")))
+    );
+
+    write_plugin(&fs, "two");
+    write_helper(&fs, "c");
+    server
+        .notify(
+            "workspace/didChangeWatchedFiles",
+            changed(uri!("helper.js")),
+        )
+        .await?;
+    wait_for_notification(&mut receiver, published_messages(&["two c"]))
+        .await
+        .context("expected the diagnostic of the fixed plugin")?;
+
+    server.close_document().await?;
+    server.shutdown().await?;
+    reader.abort();
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn pull_diagnostics_for_css_files() -> Result<()> {
     let fs = MemoryFileSystem::default();
     let config = r#"{
@@ -8662,6 +8796,107 @@ async fn watched_ancestor_ignore_changes_reload_workspace_folder_without_root_ur
         features: FeatureName::default(),
         ignore_kind: IgnoreKind::Path,
     })?);
+
+    server.shutdown().await?;
+    reader.abort();
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn watches_symlinked_plugin_files_outside_of_the_workspace_folder() -> Result<()> {
+    let mut fs = TemporaryFs::new("watches_symlinked_plugin_files_outside_of_the_workspace_folder");
+    fs.create_file(
+        "project/biome.json",
+        r#"{ "plugins": ["./linked/plugin.js"] }"#,
+    );
+    fs.create_file(
+        "shared/plugin.js",
+        r#"import { ast, defineRule } from "@biomejs/runtime/plugin";
+        import { run } from "./helper.js";
+        export default defineRule({ query: ast("JS_MODULE"), run });"#,
+    );
+    fs.create_file("shared/helper.js", "export const run = () => {};");
+    let project_path = fs.working_directory.join("project");
+    let shared_path = fs.working_directory.join("shared");
+    std::os::unix::fs::symlink(&shared_path, project_path.join("linked"))?;
+
+    let to_directory_uri = |path: &std::path::Path| {
+        Uri::from_str(
+            url::Url::from_directory_path(path)
+                .expect("path should convert to a URL")
+                .as_str(),
+        )
+    };
+    let project_uri = to_directory_uri(project_path.as_std_path())?;
+    let shared_uri = to_directory_uri(&shared_path.canonicalize()?)?;
+
+    let factory = ServerFactory::new_with_fs(Arc::new(fs.create_os()));
+    let (service, client) = factory.create().into_inner();
+    let (stream, sink) = client.split();
+    let mut server = Server::new(service);
+    let (sender, mut receiver) = channel(CHANNEL_BUFFER_SIZE);
+    let reader = tokio::spawn(client_handler(stream, sink, sender));
+
+    let _result: InitializeResult = server
+        .request(
+            "initialize",
+            "_init",
+            InitializeParams {
+                capabilities: ClientCapabilities {
+                    workspace: Some(lsp::WorkspaceClientCapabilities {
+                        did_change_watched_files: Some(
+                            lsp::DidChangeWatchedFilesClientCapabilities {
+                                dynamic_registration: Some(true),
+                                relative_pattern_support: Some(true),
+                            },
+                        ),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                workspace_folders: Some(vec![WorkspaceFolder {
+                    uri: project_uri,
+                    name: "project".to_string(),
+                }]),
+                ..Default::default()
+            },
+        )
+        .await?
+        .context("initialize returned None")?;
+    server.initialized().await?;
+
+    let registration = wait_for_notification(&mut receiver, |notification| {
+        matches!(notification, ServerNotification::RegisterCapability(_))
+    })
+    .await;
+    let Some(ServerNotification::RegisterCapability(params)) = registration else {
+        panic!("expected watched-file registration");
+    };
+    let registration = params
+        .registrations
+        .into_iter()
+        .find(|registration| registration.id == "biome_did_change_watched_files")
+        .context("watched-file registration not found")?;
+    let options: lsp::DidChangeWatchedFilesRegistrationOptions = from_value(
+        registration
+            .register_options
+            .context("watched-file registration has no options")?,
+    )?;
+    for file_name in ["plugin.js", "helper.js"] {
+        let expected = lsp::GlobPattern::Relative(lsp::RelativePattern {
+            base_uri: lsp::OneOf::Right(shared_uri.clone()),
+            pattern: file_name.to_string(),
+        });
+        assert!(
+            options
+                .watchers
+                .iter()
+                .any(|watcher| watcher.glob_pattern == expected),
+            "missing watcher for {file_name}: {:?}",
+            options.watchers
+        );
+    }
 
     server.shutdown().await?;
     reader.abort();

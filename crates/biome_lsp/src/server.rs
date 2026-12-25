@@ -18,6 +18,7 @@ use biome_service::workspace::{
     CloseProjectParams, GritSearchQuery, RageEntry, RageParams, RageResult, ServiceNotification,
 };
 use biome_service::{WatcherInstruction, Workspace, WorkspaceServer};
+use camino::Utf8Path;
 use crossbeam::channel::{Sender, bounded};
 use futures::FutureExt;
 use futures::future::ready;
@@ -25,6 +26,7 @@ use rustc_hash::FxHashMap;
 use serde_json::json;
 use std::panic::{AssertUnwindSafe, RefUnwindSafe};
 use std::pin::Pin;
+use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
@@ -90,6 +92,28 @@ fn escape_string_glob_base(path: &str) -> String {
         }
     }
     escaped
+}
+
+/// Creates a watcher for the file at `path`, which can be outside of the workspace folders.
+///
+/// VS Code only reports files outside of the workspace folders to watchers with a relative
+/// pattern, so the pattern is relative to the parent directory when the client supports it.
+fn exact_file_watcher(path: &Utf8Path, relative_pattern_support: bool) -> FileSystemWatcher {
+    let relative_pattern = relative_pattern_support
+        .then(|| {
+            let base_uri = url::Url::from_directory_path(path.parent()?).ok()?;
+            Some(GlobPattern::Relative(RelativePattern {
+                base_uri: OneOf::Right(Uri::from_str(base_uri.as_str()).ok()?),
+                pattern: escape_string_glob_base(path.file_name()?),
+            }))
+        })
+        .flatten();
+
+    FileSystemWatcher {
+        glob_pattern: relative_pattern
+            .unwrap_or_else(|| GlobPattern::String(escape_string_glob_base(path.as_str()))),
+        kind: Some(WatchKind::all()),
+    }
 }
 
 fn watched_file_watchers(
@@ -252,6 +276,14 @@ impl LSPServer {
                 glob_pattern: GlobPattern::String(escape_string_glob_base(path.as_str())),
                 kind: Some(WatchKind::all()),
             }));
+            let mut plugin_source_paths: Vec<_> =
+                self.session.plugin_source_paths().into_iter().collect();
+            plugin_source_paths.sort_unstable();
+            watchers.extend(
+                plugin_source_paths
+                    .iter()
+                    .map(|path| exact_file_watcher(path, relative_pattern_support)),
+            );
 
             if watchers.is_empty() {
                 CapabilityStatus::Disable
@@ -439,6 +471,7 @@ impl LanguageServer for LSPServer {
             .iter()
             .filter_map(|change| Session::filesystem_path(&change.uri))
             .collect::<Vec<_>>();
+        let plugin_source_paths = self.session.plugin_source_paths();
         for file_path in file_paths {
             let is_watched_file = ConfigName::file_names()
                 .iter()
@@ -447,7 +480,8 @@ impl LanguageServer for LSPServer {
                 || file_path.ends_with("pnpm-workspace.yaml")
                 || file_path.ends_with(".gitignore")
                 || file_path.ends_with(".ignore")
-                || self.session.is_vcs_watch_path(&file_path);
+                || self.session.is_vcs_watch_path(&file_path)
+                || plugin_source_paths.contains(&file_path);
             if is_watched_file {
                 info!(
                     path = %file_path,
